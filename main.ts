@@ -541,28 +541,29 @@ class Solver {
     if (!this.propagate(this.allRows(), this.allCols())) return false;
     if (!this.probeToFixpoint()) return false;
     if (this.unknown > 0) {
-      // Belief-propagation fallback for the hard random class: plain DFS
-      // guesses almost blind here (propagation fixes ~0 cells per guess,
-      // so even a 20k-node budget solves nothing), but BP beliefs polarise
-      // to the planted grid. Fix the most confident cells, then probe +
-      // belief-guided DFS on the small remainder. Thresholds run high to
-      // low: a wrong confident cell makes the remainder unsatisfiable,
-      // which DFS proves fast, so a failed attempt is cheap and we revert
-      // and try a looser threshold. Measured on practice: all 5 hard
-      // puzzles solve at threshold 20 (i008 needs ~1014 of 3000 nodes).
+      // Belief-propagation fallback for the hard random class, where plain
+      // DFS guesses almost blind (propagation fixes ~0 cells per guess)
+      // but BP beliefs polarise to the planted grid. Fix the most
+      // confident cells, then probe + belief-guided DFS on the remainder.
+      // Round-2 hard benchmark (40 puzzles, competition distribution):
+      // above 1600 cells every solve happens at threshold 20 and the
+      // looser thresholds rescued 0/8 failures while each cost a full
+      // 3000-node DFS — so large puzzles try threshold 20 only. Below
+      // 1600 cells the looser thresholds DO rescue puzzles (BP beliefs
+      // there never reach |belief|>20; 4 random-suite puzzles solve only
+      // at 4.6 or 2.2). A failed attempt is reverted; if the fixed set
+      // is proven inconsistent, looser thresholds only fix a superset
+      // of the same cells, so they are skipped.
       this.belief = this.runBP();
+      const big = this.W * this.H > 1600;
+      const thresholds = big ? [20] : [20, 4.6, 2.2];
       let solved = false;
-      for (const th of [20, 4.6, 2.2]) {
+      for (const th of thresholds) {
         const mark = this.trail.length;
         let fixed = 0;
         for (let i = 0; i < this.W * this.H; i++) {
           if (this.grid[i] === U && Math.abs(this.belief[i]) > th) { this.setCell(i, this.belief[i] > 0 ? F : E); fixed++; }
         }
-        // provenWrong: this threshold's fixed set is inconsistent with every
-        // solution (propagation/probing contradiction, or DFS proving the
-        // remainder unsatisfiable). A looser threshold only fixes a superset
-        // of the same cells with the same values, so it is wrong too — skip
-        // it and go to the plain-DFS fallback instead of burning more budget.
         let provenWrong = false;
         if (fixed > 0) {
           if (!this.propagate(this.allRows(), this.allCols())) provenWrong = true;
@@ -579,8 +580,12 @@ class Solver {
         if (provenWrong) break;
       }
       this.belief = null;
-      // Final fallback: the original plain DFS, exactly as before.
-      this.nodes = 0; this.exhausted = false; this.nodeBudget = Math.min(2000, 500 + this.W * this.H);
+      // Final fallback: the original plain DFS. On the round-2 hard
+      // benchmark it solved 0/8 large puzzles where BP failed, and a
+      // 2000-node run on a 70x70 costs ~5 s of the shared 60 s wall —
+      // so large puzzles cap it at 500 nodes; small puzzles keep 2000.
+      this.nodes = 0; this.exhausted = false;
+      this.nodeBudget = big ? 500 : Math.min(2000, 500 + this.W * this.H);
       this.dfs();
     }
     return this.unknown === 0;
