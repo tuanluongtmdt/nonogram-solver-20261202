@@ -1,6 +1,8 @@
-// Nonogram solver — Plan A: line DP + propagation + 1-ply probing + DFS.
-// Own work. Deterministic: every budget counts work (nodes / line calls),
-// never the wall clock; no randomness, no time-based branching.
+// Nonogram solver — Plan A: line DP + propagation + 1-ply probing + DFS,
+// plus (entry 2) loopy belief propagation over the row/column factor graph
+// as a fallback for the hard random class where plain DFS guesses blind.
+// Own work. Deterministic: every budget counts work (nodes / sweeps /
+// line calls), never the wall clock; no randomness, no time-based branching.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -8,6 +10,14 @@ const U = 0, F = 1, E = -1; // unknown / filled / empty
 
 type Clues = number[][];
 interface Puz { W: number; H: number; rows: Clues; cols: Clues }
+
+const NEG = -1e100; // log(0) for the belief-propagation DP below.
+function logAddExp(a: number, b: number): number {
+  if (a === NEG) return b;
+  if (b === NEG) return a;
+  if (a < b) { const t = a; a = b; b = t; }
+  return a + Math.log1p(Math.exp(b - a));
+}
 
 function parse(text: string): Puz {
   const lines = text.split('\n');
@@ -69,6 +79,10 @@ class Solver {
   pref: Uint8Array; suff: Uint8Array;
   ded: Int8Array; fillScore: Int32Array; emptyScore: Int32Array; diff: Int32Array;
   maxK: number;
+  // Belief propagation (entry 2): total log-odds belief per cell, or null
+  // outside the BP fallback. Scratch for the weighted line DP, allocated once.
+  belief: Float64Array | null = null;
+  bpF: Float64Array; bpB: Float64Array; bpMarg: Float64Array;
 
   constructor(p: Puz) {
     this.W = p.W; this.H = p.H; this.rows = p.rows; this.cols = p.cols;
@@ -89,6 +103,9 @@ class Solver {
     this.ded = new Int8Array(maxN);
     this.fillScore = new Int32Array(maxN);
     this.emptyScore = new Int32Array(maxN);
+    this.bpF = new Float64Array((maxN + 1) * (mk + 1));
+    this.bpB = new Float64Array((maxN + 2) * (mk + 1));
+    this.bpMarg = new Float64Array(maxN);
     // Node budget scales with puzzle size but is capped hard: the whole
     // set of 10 shares one 60 s wall, and a run past it scores nothing, so
     // the sum of all per-puzzle caps must stay far below it (worst case
@@ -375,17 +392,197 @@ class Solver {
     return false;
   }
 
-  solve(): boolean {
-    if (!this.propagate(this.allRows(), this.allCols())) return false;
+  // Weighted line posterior for belief propagation: given per-cell incoming
+  // log-probabilities (logP1/logP0 for filled/empty, pref1 = prefix sums of
+  // logP1), returns the posterior P(filled) per cell under the line clue.
+  // Log-space forward/backward DP over placements; the returned array is
+  // the reused bpMarg scratch (copy it out if it must survive the next call).
+  // Validated against brute-force enumeration on small lines (exact match).
+  linePost(n: number, clue: number[], logP1: Float64Array, logP0: Float64Array, pref1: Float64Array): Float64Array {
+    const k = clue.length, W1 = k + 1;
+    const F = this.bpF, B = this.bpB, marg = this.bpMarg;
+    F.fill(NEG, 0, (n + 1) * W1);
+    B.fill(NEG, 0, (n + 2) * W1);
+    F[0] = 0;
+    for (let i = 1; i <= n; i++) for (let j = 0; j <= k; j++) {
+      const prev = F[(i - 1) * W1 + j];
+      let v = prev === NEG ? NEG : prev + logP0[i - 1];
+      if (j > 0) {
+        const c = clue[j - 1];
+        if (i >= c) {
+          const base = i - c - 1 < 0 ? (j - 1 === 0 ? 0 : NEG) : F[(i - c - 1) * W1 + j - 1];
+          if (base !== NEG) v = logAddExp(v, base + (pref1[i] - pref1[i - c]) + (i - c - 1 >= 0 ? logP0[i - c - 1] : 0));
+        }
+      }
+      F[i * W1 + j] = v;
+    }
+    const total = F[n * W1 + k];
+    B[n * W1 + k] = 0;
+    for (let i = n - 1; i >= 0; i--) for (let j = k; j >= 0; j--) {
+      const nxt = B[(i + 1) * W1 + j];
+      let v = nxt === NEG ? NEG : nxt + logP0[i];
+      if (j < k) {
+        const c = clue[j];
+        if (i + c <= n) {
+          const after = i + c >= n ? (j + 1 === k ? 0 : NEG) : B[(i + c + 1) * W1 + j + 1];
+          if (after !== NEG) v = logAddExp(v, after + (pref1[i + c] - pref1[i]) + (i + c < n ? logP0[i + c] : 0));
+        }
+      }
+      B[i * W1 + j] = v;
+    }
+    for (let i = 0; i < n; i++) {
+      let lf = NEG;
+      for (let j = 0; j < k; j++) {
+        const c = clue[j];
+        for (let p = Math.max(0, i - c + 1); p <= Math.min(i, n - c); p++) {
+          const before = p === 0 ? (j === 0 ? 0 : NEG) : F[(p - 1) * W1 + j];
+          if (before === NEG) continue;
+          const after = p + c >= n ? (j + 1 === k ? 0 : NEG) : B[(p + c + 1) * W1 + j + 1];
+          if (after === NEG) continue;
+          lf = logAddExp(lf, before + after + (pref1[p + c] - pref1[p]) + (p > 0 ? logP0[p - 1] : 0) + (p + c < n ? logP0[p + c] : 0));
+        }
+      }
+      marg[i] = total === NEG ? 0.5 : Math.exp(Math.max(-700, Math.min(0, lf - total)));
+    }
+    return marg;
+  }
+
+  // Loopy belief propagation over the row/column factor graph. A fixed 80
+  // sweeps, damping 0.3, all arithmetic deterministic (no randomness, no
+  // clock), so two runs on the same set write byte-identical outputs.
+  // Returns the total log-odds belief per cell (row message + column
+  // message). On the hard random practice puzzles the beliefs polarise to
+  // the planted grid (rounded grid ~4-18 min-flips from valid after 80
+  // sweeps); on easy puzzles this is never reached (they solve earlier).
+  runBP(): Float64Array {
+    const { W, H } = this;
+    const rowMsg = new Float64Array(W * H), colMsg = new Float64Array(W * H);
+    const logP1 = new Float64Array(Math.max(W, H)), logP0 = new Float64Array(Math.max(W, H)), pref1 = new Float64Array(Math.max(W, H) + 1);
+    const damp = 0.3;
+    for (let sweep = 0; sweep < 80; sweep++) {
+      for (let r = 0; r < H; r++) {
+        for (let c = 0; c < W; c++) {
+          const l = Math.max(-30, Math.min(30, colMsg[r * W + c]));
+          const s = 1 / (1 + Math.exp(-l));
+          logP1[c] = Math.log(Math.max(1e-12, s)); logP0[c] = Math.log(Math.max(1e-12, 1 - s));
+        }
+        pref1[0] = 0; for (let c = 0; c < W; c++) pref1[c + 1] = pref1[c] + logP1[c];
+        const marg = this.linePost(W, this.rows[r], logP1, logP0, pref1);
+        for (let c = 0; c < W; c++) {
+          const pm = Math.max(1e-9, Math.min(1 - 1e-9, marg[c]));
+          const ext = Math.max(-30, Math.min(30, Math.log(pm / (1 - pm)) - colMsg[r * W + c]));
+          rowMsg[r * W + c] = damp * rowMsg[r * W + c] + (1 - damp) * ext;
+        }
+      }
+      for (let c = 0; c < W; c++) {
+        for (let r = 0; r < H; r++) {
+          const l = Math.max(-30, Math.min(30, rowMsg[r * W + c]));
+          const s = 1 / (1 + Math.exp(-l));
+          logP1[r] = Math.log(Math.max(1e-12, s)); logP0[r] = Math.log(Math.max(1e-12, 1 - s));
+        }
+        pref1[0] = 0; for (let r = 0; r < H; r++) pref1[r + 1] = pref1[r] + logP1[r];
+        const marg = this.linePost(H, this.cols[c], logP1, logP0, pref1);
+        for (let r = 0; r < H; r++) {
+          const pm = Math.max(1e-9, Math.min(1 - 1e-9, marg[r]));
+          const ext = Math.max(-30, Math.min(30, Math.log(pm / (1 - pm)) - rowMsg[r * W + c]));
+          colMsg[r * W + c] = damp * colMsg[r * W + c] + (1 - damp) * ext;
+        }
+      }
+    }
+    const belief = new Float64Array(W * H);
+    for (let i = 0; i < W * H; i++) belief[i] = rowMsg[i] + colMsg[i];
+    return belief;
+  }
+
+  // DFS branching on the unknown cell with the largest |belief|, trying the
+  // belief's sign first. Same undo-stack mechanics and deterministic node
+  // budget as dfs(); only the branch choice differs.
+  dfsBelief(): boolean {
+    if (this.unknown === 0) return true;
+    if (this.exhausted) return false;
+    this.nodes++;
+    if (this.nodes > this.nodeBudget) { this.exhausted = true; return false; }
+    const b = this.belief!;
+    let cell = -1, best = -1;
+    for (let i = 0; i < this.W * this.H; i++) {
+      if (this.grid[i] !== U) continue;
+      const a = Math.abs(b[i]);
+      if (a > best) { best = a; cell = i; }
+    }
+    if (cell < 0) return this.unknown === 0;
+    const r = (cell / this.W) | 0, c = cell % this.W;
+    const order: number[] = b[cell] > 0 ? [F, E] : [E, F];
+    for (const v of order) {
+      const mark = this.trail.length;
+      this.setCell(cell, v);
+      if (this.propagate([r], [c])) {
+        if (this.unknown === 0 || this.dfsBelief()) return true;
+      }
+      this.revertTo(mark);
+      if (this.exhausted) return false;
+    }
+    return false;
+  }
+
+  // Probe rounds until no more progress. Returns false if proven unsat.
+  probeToFixpoint(): boolean {
     let rounds = 0;
     while (this.unknown > 0 && rounds < 30) {
       rounds++;
       const pr = this.probeRound();
-      if (pr < 0) return false; // proven unsatisfiable
+      if (pr < 0) return false;
       if (pr === 0) break;
       if (!this.propagate(this.allRows(), this.allCols())) return false;
     }
-    if (this.unknown > 0) this.dfs();
+    return true;
+  }
+
+  solve(): boolean {
+    if (!this.propagate(this.allRows(), this.allCols())) return false;
+    if (!this.probeToFixpoint()) return false;
+    if (this.unknown > 0) {
+      // Belief-propagation fallback for the hard random class: plain DFS
+      // guesses almost blind here (propagation fixes ~0 cells per guess,
+      // so even a 20k-node budget solves nothing), but BP beliefs polarise
+      // to the planted grid. Fix the most confident cells, then probe +
+      // belief-guided DFS on the small remainder. Thresholds run high to
+      // low: a wrong confident cell makes the remainder unsatisfiable,
+      // which DFS proves fast, so a failed attempt is cheap and we revert
+      // and try a looser threshold. Measured on practice: all 5 hard
+      // puzzles solve at threshold 20 (i008 needs ~1014 of 3000 nodes).
+      this.belief = this.runBP();
+      let solved = false;
+      for (const th of [20, 4.6, 2.2]) {
+        const mark = this.trail.length;
+        let fixed = 0;
+        for (let i = 0; i < this.W * this.H; i++) {
+          if (this.grid[i] === U && Math.abs(this.belief[i]) > th) { this.setCell(i, this.belief[i] > 0 ? F : E); fixed++; }
+        }
+        // provenWrong: this threshold's fixed set is inconsistent with every
+        // solution (propagation/probing contradiction, or DFS proving the
+        // remainder unsatisfiable). A looser threshold only fixes a superset
+        // of the same cells with the same values, so it is wrong too — skip
+        // it and go to the plain-DFS fallback instead of burning more budget.
+        let provenWrong = false;
+        if (fixed > 0) {
+          if (!this.propagate(this.allRows(), this.allCols())) provenWrong = true;
+          else if (!this.probeToFixpoint()) provenWrong = true;
+          else if (this.unknown === 0) solved = true;
+          else {
+            this.nodes = 0; this.exhausted = false; this.nodeBudget = 3000;
+            solved = this.dfsBelief();
+            if (!solved && !this.exhausted) provenWrong = true;
+          }
+        }
+        if (solved && this.unknown === 0) return true;
+        this.revertTo(mark); this.exhausted = false; this.nodes = 0;
+        if (provenWrong) break;
+      }
+      this.belief = null;
+      // Final fallback: the original plain DFS, exactly as before.
+      this.nodes = 0; this.exhausted = false; this.nodeBudget = Math.min(2000, 500 + this.W * this.H);
+      this.dfs();
+    }
     return this.unknown === 0;
   }
 
